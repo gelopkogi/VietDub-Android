@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="vietdub_bg">#070B09</color>
+    <color name="vietdub_surface">#0D1511</color>
+    <color name="vietdub_accent">#27D884</color>
+</resources>

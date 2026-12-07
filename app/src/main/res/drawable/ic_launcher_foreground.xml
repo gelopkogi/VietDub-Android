@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bold geometric play-badge in emerald green inside 66dp safe zone (21..87) -->
+    <path
+        android:fillColor="#27D884"
+        android:pathData="M31,32 C31,29.2 34.1,27.5 36.5,29.0 L61.5,44.5 C63.7,45.9 63.7,49.1 61.5,50.5 L36.5,66.0 C34.1,67.5 31,65.8 31,63.0 Z" />
+    <!-- Vertical dubbing voice wave bars in bright cyan -->
+    <path
+        android:fillColor="#3FD8EE"
+        android:pathData="M68,36 C68,34.3 69.3,33 71,33 C72.7,33 74,34.3 74,36 L74,59 C74,60.7 72.7,62 71,62 C69.3,62 68,60.7 68,59 Z" />
+    <path
+        android:fillColor="#3FD8EE"
+        android:pathData="M78,42 C78,40.3 79.3,39 81,39 C82.7,39 84,40.3 84,42 L84,53 C84,54.7 82.7,56 81,56 C79.3,56 78,54.7 78,53 Z" />
+    <!-- Subtitle ribbon bar below -->
+    <path
+        android:fillColor="#27D884"
+        android:pathData="M31,73 C31,71.3 32.3,70 34,70 L56,70 C57.7,70 59,71.3 59,73 C59,74.7 57.7,76 56,76 L34,76 C32.3,76 31,74.7 31,73 Z" />
+    <path
+        android:fillColor="#3FD8EE"
+        android:pathData="M64,73 C64,71.3 65.3,70 67,70 L81,70 C82.7,70 84,71.3 84,73 C84,74.7 82.7,76 81,76 L67,76 C65.3,76 64,74.7 64,73 Z" />
+</vector>

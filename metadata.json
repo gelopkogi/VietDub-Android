@@ -1,0 +1,6 @@
+{
+  "name": "VietDub",
+  "description": "Ứng dụng dịch phụ đề và lồng tiếng video sang tiếng Việt chạy trực tiếp trên điện thoại Android, miễn phí mặc định và không yêu cầu khóa API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

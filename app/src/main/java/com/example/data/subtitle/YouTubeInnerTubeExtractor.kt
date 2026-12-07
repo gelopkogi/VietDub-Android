@@ -1,0 +1,463 @@
+package com.example.data.subtitle
+
+import com.example.domain.model.ExtractedSubtitles
+import com.example.domain.model.SubtitleTrackInfo
+import com.example.domain.model.VideoMetadata
+import com.example.domain.model.VietDubException
+import com.example.domain.provider.SubtitleExtractor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
+
+class YouTubeInnerTubeExtractor(
+    private val httpClient: OkHttpClient,
+) : SubtitleExtractor {
+
+    override val id: String = "youtube_innertube"
+    override val displayName: String = "YouTube InnerTube trực tiếp"
+
+    private val activeCall = AtomicReference<Call?>(null)
+
+    override fun canHandle(url: String): Boolean = extractVideoId(url) != null
+
+    override fun cancelActive() {
+        activeCall.getAndSet(null)?.cancel()
+    }
+
+    override suspend fun extract(
+        url: String,
+        preferredSourceLang: String?,
+        onStatus: (String) -> Unit,
+    ): ExtractedSubtitles = withContext(Dispatchers.IO) {
+        val videoId = extractVideoId(url)
+            ?: throw VietDubException.InvalidUrl("Liên kết không phải video YouTube hợp lệ.")
+
+        onStatus("Đang kết nối trực tiếp YouTube bằng mạng điện thoại...")
+
+        var playerJson: JSONObject? = null
+        var lastPlayabilityError: String? = null
+
+        val profiles = listOf(
+            InnerTubeProfile(
+                name = "ANDROID",
+                version = "20.10.38",
+                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US)",
+                extraClientFields = mapOf(
+                    "androidSdkVersion" to 34,
+                    "hl" to "en",
+                    "gl" to "US",
+                )
+            ),
+            InnerTubeProfile(
+                name = "IOS",
+                version = "20.10.4",
+                userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)",
+                extraClientFields = mapOf(
+                    "deviceMake" to "Apple",
+                    "deviceModel" to "iPhone16,2",
+                    "hl" to "en",
+                    "gl" to "US",
+                )
+            ),
+            InnerTubeProfile(
+                name = "WEB",
+                version = "2.20250214.01.00",
+                userAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                extraClientFields = mapOf(
+                    "hl" to "en",
+                    "gl" to "US",
+                )
+            ),
+        )
+
+        for (profile in profiles) {
+            currentCoroutineContext().ensureActive()
+            val candidate = fetchInnerTubePlayer(videoId, profile)
+            if (candidate != null) {
+                val playability = candidate.optJSONObject("playabilityStatus")
+                val status = playability?.optString("status").orEmpty()
+                val hasCaptions = hasCaptionTracks(candidate)
+                if (hasCaptions || status.equals("OK", ignoreCase = true)) {
+                    playerJson = candidate
+                    if (hasCaptions) break
+                } else if (status.isNotBlank()) {
+                    lastPlayabilityError = playability?.optString("reason")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: status
+                }
+            }
+        }
+
+        // Dự phòng đọc trang watch HTML nếu InnerTube chưa trả captionTracks
+        if (playerJson == null || !hasCaptionTracks(playerJson)) {
+            currentCoroutineContext().ensureActive()
+            onStatus("Đang kiểm tra thêm dữ liệu phụ đề từ trang YouTube...")
+            val webFallback = fetchFromWatchHtml(videoId)
+            if (webFallback != null && (playerJson == null || hasCaptionTracks(webFallback))) {
+                playerJson = webFallback
+            }
+        }
+
+        val resolvedPlayer = playerJson ?: throw VietDubException.ExtractorFailed(
+            lastPlayabilityError?.let { "YouTube từ chối phát video này: $it" }
+                ?: "Không đọc được thông tin video từ YouTube. Hãy kiểm tra lại liên kết hoặc thử chế độ dự phòng."
+        )
+
+        val playabilityStatus = resolvedPlayer.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+        if (playabilityStatus.equals("ERROR", ignoreCase = true) ||
+            playabilityStatus.equals("UNPLAYABLE", ignoreCase = true)
+        ) {
+            val reason = resolvedPlayer.optJSONObject("playabilityStatus")?.optString("reason").orEmpty()
+            throw VietDubException.ExtractorFailed(
+                if (reason.isNotBlank()) "Video không khả dụng trên YouTube: $reason"
+                else "Video này ở chế độ riêng tư hoặc đã bị gỡ trên YouTube."
+            )
+        }
+
+        val videoDetails = resolvedPlayer.optJSONObject("videoDetails")
+        val title = videoDetails?.optString("title")?.takeIf { it.isNotBlank() } ?: "Video YouTube ($videoId)"
+        val author = videoDetails?.optString("author")?.takeIf { it.isNotBlank() }
+        val durationSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull()
+        val thumbUrl = extractBestThumbnail(videoDetails) ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+        val tracks = parseCaptionTracks(resolvedPlayer)
+        if (tracks.isEmpty()) {
+            throw VietDubException.NoSubtitlesAvailable(
+                message = "Video \"$title\" không có phụ đề sẵn trên YouTube. Tính năng tự nhận dạng giọng nói offline sẽ có ở Giai đoạn 4 — hiện tại bạn có thể dán bản chép lời hoặc chọn tệp .srt/.vtt.",
+                videoTitle = title,
+            )
+        }
+
+        val selectedTrack = chooseBestTrack(tracks, preferredSourceLang)
+        val captionBaseUrl = selectedTrack.url
+            ?: throw VietDubException.ExtractorFailed("Không tìm thấy đường dẫn tải phụ đề cho ngôn ngữ ${selectedTrack.displayName}.")
+
+        onStatus("Đang tải phụ đề gốc (${selectedTrack.displayName})...")
+        currentCoroutineContext().ensureActive()
+
+        val cues = downloadAndParseTrack(captionBaseUrl)
+        if (cues.isEmpty()) {
+            throw VietDubException.NoSubtitlesAvailable(
+                message = "Đã thấy rãnh phụ đề (${selectedTrack.displayName}) nhưng nội dung trống. Bạn có thể thử dán bản chép lời hoặc chọn tệp .srt/.vtt.",
+                videoTitle = title,
+            )
+        }
+
+        val metadata = VideoMetadata(
+            sourceUrl = "https://www.youtube.com/watch?v=$videoId",
+            videoId = videoId,
+            title = title,
+            author = author,
+            durationSeconds = durationSec,
+            thumbnailUrl = thumbUrl,
+            platform = "YouTube",
+            availableTracks = tracks,
+            selectedTrackLanguage = selectedTrack.languageCode,
+            isAutoGenerated = selectedTrack.isAutoGenerated,
+        )
+
+        ExtractedSubtitles(
+            metadata = metadata,
+            cues = cues,
+            extractorUsed = displayName,
+        )
+    }
+
+    private fun fetchInnerTubePlayer(videoId: String, profile: InnerTubeProfile): JSONObject? {
+        val clientJson = JSONObject().apply {
+            put("clientName", profile.name)
+            put("clientVersion", profile.version)
+            profile.extraClientFields.forEach { (k, v) -> put(k, v) }
+        }
+        val payload = JSONObject().apply {
+            put("videoId", videoId)
+            put("context", JSONObject().put("client", clientJson))
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+        }
+
+        val request = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", profile.userAgent)
+            .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        return executeJsonRequest(request)
+    }
+
+    private fun fetchFromWatchHtml(videoId: String): JSONObject? {
+        val request = Request.Builder()
+            .url("https://www.youtube.com/watch?v=$videoId&hl=en&bpctr=9999999999")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            )
+            .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
+            .get()
+            .build()
+
+        val call = httpClient.newCall(request)
+        activeCall.set(call)
+        return try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) return null
+                val html = response.body?.string().orEmpty()
+                val marker = "var ytInitialPlayerResponse = "
+                val startIdx = html.indexOf(marker)
+                if (startIdx < 0) return null
+                extractBalancedJsonObject(html, startIdx + marker.length)?.let { JSONObject(it) }
+            }
+        } catch (e: IOException) {
+            if (call.isCanceled()) throw e
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            activeCall.compareAndSet(call, null)
+        }
+    }
+
+    private fun downloadAndParseTrack(baseUrl: String): List<com.example.domain.model.SubtitleCue> {
+        val normalizedBase = baseUrl.replace("\\u0026", "&")
+        val json3Url = if (normalizedBase.contains("fmt=")) {
+            normalizedBase.replace(Regex("""fmt=[^&]+"""), "fmt=json3")
+        } else {
+            "$normalizedBase&fmt=json3"
+        }
+
+        val json3Body = executeTextGet(json3Url)
+        if (!json3Body.isNullOrBlank()) {
+            val parsed = runCatching { SrtVttParser.parseSubtitleContent(json3Body) }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) return parsed
+        }
+
+        val xmlBody = executeTextGet(normalizedBase)
+        if (!xmlBody.isNullOrBlank()) {
+            val parsed = runCatching { SrtVttParser.parseSubtitleContent(xmlBody) }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) return parsed
+        }
+
+        return emptyList()
+    }
+
+    private fun executeJsonRequest(request: Request): JSONObject? {
+        val call = httpClient.newCall(request)
+        activeCall.set(call)
+        return try {
+            call.execute().use { response ->
+                if (response.code == 429) {
+                    throw VietDubException.RateLimited(
+                        "YouTube đang tạm giới hạn tần suất từ mạng hiện tại. Hãy đợi ít phút rồi thử lại."
+                    )
+                }
+                if (!response.isSuccessful) return null
+                val body = response.body?.string() ?: return null
+                JSONObject(body)
+            }
+        } catch (e: VietDubException) {
+            throw e
+        } catch (e: IOException) {
+            if (call.isCanceled()) throw e
+            throw VietDubException.NoNetwork(
+                "Không kết nối được tới YouTube. Vui lòng kiểm tra Wi-Fi hoặc 4G của điện thoại.",
+                e
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            activeCall.compareAndSet(call, null)
+        }
+    }
+
+    private fun executeTextGet(url: String): String? {
+        val request = Request.Builder()
+            .url(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            )
+            .get()
+            .build()
+
+        val call = httpClient.newCall(request)
+        activeCall.set(call)
+        return try {
+            call.execute().use { response ->
+                if (response.code == 429) {
+                    throw VietDubException.RateLimited(
+                        "YouTube đang giới hạn tần suất tải phụ đề. Vui lòng thử lại sau vài phút."
+                    )
+                }
+                if (!response.isSuccessful) null else response.body?.string()
+            }
+        } catch (e: VietDubException) {
+            throw e
+        } catch (e: IOException) {
+            if (call.isCanceled()) throw e
+            throw VietDubException.NoNetwork("Mất kết nối mạng khi tải tệp phụ đề từ YouTube.", e)
+        } finally {
+            activeCall.compareAndSet(call, null)
+        }
+    }
+
+    private fun hasCaptionTracks(playerJson: JSONObject): Boolean {
+        val arr = playerJson
+            .optJSONObject("captions")
+            ?.optJSONObject("playerCaptionsTracklistRenderer")
+            ?.optJSONArray("captionTracks")
+        return arr != null && arr.length() > 0
+    }
+
+    private fun parseCaptionTracks(playerJson: JSONObject): List<SubtitleTrackInfo> {
+        val arr = playerJson
+            .optJSONObject("captions")
+            ?.optJSONObject("playerCaptionsTracklistRenderer")
+            ?.optJSONArray("captionTracks")
+            ?: return emptyList()
+
+        val list = mutableListOf<SubtitleTrackInfo>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val baseUrl = item.optString("baseUrl").takeIf { it.isNotBlank() } ?: continue
+            val langCode = item.optString("languageCode").ifBlank { "und" }
+            val kind = item.optString("kind")
+            val isAuto = kind.equals("asr", ignoreCase = true)
+            val nameObj = item.optJSONObject("name")
+            val nameText = nameObj?.optString("simpleText")?.takeIf { it.isNotBlank() }
+                ?: nameObj?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")?.takeIf { it.isNotBlank() }
+                ?: langCode.uppercase()
+
+            list.add(
+                SubtitleTrackInfo(
+                    languageCode = langCode,
+                    displayName = if (isAuto) "$nameText (Tự động)" else nameText,
+                    isAutoGenerated = isAuto,
+                    url = baseUrl,
+                )
+            )
+        }
+        return list
+    }
+
+    private fun chooseBestTrack(
+        tracks: List<SubtitleTrackInfo>,
+        preferredSourceLang: String?,
+    ): SubtitleTrackInfo {
+        val normalizedPref = preferredSourceLang?.lowercase()?.takeIf { it.isNotBlank() && it != "auto" }
+
+        if (normalizedPref != null) {
+            val prefBase = normalizedPref.substringBefore("-")
+            tracks.firstOrNull { !it.isAutoGenerated && matchesLang(it.languageCode, normalizedPref, prefBase) }
+                ?.let { return it }
+            tracks.firstOrNull { matchesLang(it.languageCode, normalizedPref, prefBase) }
+                ?.let { return it }
+        }
+
+        // Ưu tiên phụ đề thủ công (không phải auto ASR), sau đó ưu tiên tiếng Anh hoặc rãnh đầu tiên
+        tracks.firstOrNull { !it.isAutoGenerated && it.languageCode.startsWith("en", ignoreCase = true) }
+            ?.let { return it }
+        tracks.firstOrNull { !it.isAutoGenerated }
+            ?.let { return it }
+        tracks.firstOrNull { it.languageCode.startsWith("en", ignoreCase = true) }
+            ?.let { return it }
+        return tracks.first()
+    }
+
+    private fun matchesLang(trackCode: String, fullPref: String, basePref: String): Boolean {
+        val lower = trackCode.lowercase()
+        return lower == fullPref || lower == basePref || lower.startsWith("$basePref-")
+    }
+
+    private fun extractBestThumbnail(videoDetails: JSONObject?): String? {
+        val thumbs = videoDetails?.optJSONObject("thumbnail")?.optJSONArray("thumbnails") ?: return null
+        if (thumbs.length() == 0) return null
+        return thumbs.optJSONObject(thumbs.length() - 1)?.optString("url")?.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractBalancedJsonObject(source: String, startIndex: Int): String? {
+        val openIdx = source.indexOf('{', startIndex)
+        if (openIdx < 0) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in openIdx until source.length) {
+            val ch = source[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            return source.substring(openIdx, i + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private data class InnerTubeProfile(
+        val name: String,
+        val version: String,
+        val userAgent: String,
+        val extraClientFields: Map<String, Any>,
+    )
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val urlExtractRegex = Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE)
+        private val ytPatterns = listOf(
+            Regex("""(?:youtube\.com/watch\?[^#\s]*v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/|youtube\.com/live/)([A-Za-z0-9_-]{11})"""),
+            Regex("""[?&]v=([A-Za-z0-9_-]{11})"""),
+        )
+
+        fun extractFirstUrl(rawText: String): String? {
+            val match = urlExtractRegex.find(rawText.trim()) ?: return null
+            return match.value.trimEnd('.', ',', ';', ')', ']', '"', '\'')
+        }
+
+        fun extractVideoId(rawInput: String): String? {
+            val candidate = extractFirstUrl(rawInput) ?: rawInput.trim()
+            for (pattern in ytPatterns) {
+                val id = pattern.find(candidate)?.groupValues?.getOrNull(1)
+                if (!id.isNullOrBlank()) return id
+            }
+            return null
+        }
+
+        fun detectPlatformLabel(rawInput: String): String {
+            val lower = rawInput.lowercase()
+            return when {
+                extractVideoId(rawInput) != null -> "YouTube"
+                lower.contains("tiktok.com") -> "TikTok"
+                lower.contains("facebook.com") || lower.contains("fb.watch") -> "Facebook"
+                lower.contains("instagram.com") -> "Instagram"
+                lower.contains("vimeo.com") -> "Vimeo"
+                lower.contains("bilibili.com") -> "Bilibili"
+                lower.startsWith("http://") || lower.startsWith("https://") -> "Liên kết web"
+                else -> ""
+            }
+        }
+    }
+}

@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">VietDub</string>
+    <string name="share_intent_label">Dịch phụ đề với VietDub</string>
+
+    <!-- Bottom navigation -->
+    <string name="nav_home">Trang chủ</string>
+    <string name="nav_processing">Đang xử lý</string>
+    <string name="nav_result">Kết quả</string>
+    <string name="nav_settings">Cài đặt</string>
+
+    <!-- Content descriptions -->
+    <string name="cd_paste_link">Dán liên kết từ bộ nhớ tạm</string>
+    <string name="cd_clear_input">Xóa nội dung nhập</string>
+    <string name="cd_preview_voice">Nghe thử giọng đọc</string>
+    <string name="cd_stop_voice">Dừng nghe thử giọng đọc</string>
+    <string name="cd_search_subtitles">Tìm kiếm trong phụ đề</string>
+    <string name="cd_clear_search">Xóa từ khóa tìm kiếm</string>
+    <string name="cd_video_thumbnail">Ảnh thu nhỏ của video</string>
+    <string name="cd_export_srt">Xuất tệp phụ đề SRT</string>
+    <string name="cd_cancel_job">Hủy tiến trình hiện tại</string>
+</resources>
