@@ -1,0 +1,136 @@
+name: Build and Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tên tag Release (ví dụ: v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+        type: string
+      prerelease:
+        description: 'Đánh dấu là bản thử nghiệm (Pre-release)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Build VietDub Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Thiết lập Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Chấp nhận giấy phép Android SDK (hỗ trợ API 36.1)
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Cấu hình Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cấp quyền thực thi cho gradlew
+        run: chmod +x gradlew
+
+      - name: Xác định tên phiên bản (Tag)
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag_name }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Chuẩn bị Keystore ký APK (alias = upload)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${{ github.workspace }}/my-upload-key.jks"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "mode=secret" >> "$GITHUB_OUTPUT"
+            echo "Sử dụng Keystore cố định từ GitHub Secrets."
+          else
+            TEMP_PASS="vietdub-ci-temp-pass"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype JKS \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias upload \
+              -storepass "$TEMP_PASS" \
+              -keypass "$TEMP_PASS" \
+              -dname "CN=VietDub, OU=Android, O=VietDub, L=VN, S=VN, C=VN"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "mode=ephemeral" >> "$GITHUB_OUTPUT"
+            echo "::warning::Chưa thiết lập GitHub Secrets cho keystore. Đang ký bằng keystore tạm (cài đè bản sau sẽ cần gỡ bản cũ)."
+          fi
+
+      - name: Build APK Release
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Đổi tên file APK và tạo mã kiểm tra SHA-256
+        id: package
+        run: |
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "Không tìm thấy file APK tại $APK_SRC"
+            exit 1
+          fi
+          OUT_DIR="${{ github.workspace }}/release-artifacts"
+          mkdir -p "$OUT_DIR"
+          APK_NAME="VietDub-${{ steps.meta.outputs.tag_name }}.apk"
+          cp "$APK_SRC" "$OUT_DIR/$APK_NAME"
+          (cd "$OUT_DIR" && sha256sum "$APK_NAME" > SHA256SUMS.txt)
+          echo "apk_path=$OUT_DIR/$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "checksum_path=$OUT_DIR/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Lưu bản sao APK vào Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VietDub-${{ steps.meta.outputs.tag_name }}
+          path: |
+            ${{ steps.package.outputs.apk_path }}
+            ${{ steps.package.outputs.checksum_path }}
+          retention-days: 14
+
+      - name: Tạo GitHub Release và đính kèm APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: VietDub ${{ steps.meta.outputs.tag_name }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.package.outputs.apk_path }}
+            ${{ steps.package.outputs.checksum_path }}
+            
