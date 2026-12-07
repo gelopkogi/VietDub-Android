@@ -59,8 +59,17 @@ data class ResultUiState(
     val exportMode: SrtExportMode = SrtExportMode.VIETNAMESE_ONLY,
     val isExporting: Boolean = false,
     val lastSavedLocation: String? = null,
+    val isDubbingMp4: Boolean = false,
+    val mp4Progress: Float = 0f,
+    val mp4StatusMessage: String = "",
+    val originalAudioVolume: Float = 0.25f,
+    val dubbedAudioVolume: Float = 1.0f,
+    val selectedLocalVideoUri: String? = null,
+    val selectedLocalVideoName: String? = null,
+    val lastSavedMp4Location: String? = null,
 ) {
     val hasResult: Boolean get() = cues.isNotEmpty()
+    val hasSourceUrl: Boolean get() = !metadata?.sourceUrl.isNullOrBlank()
 
     val filteredCues: List<SubtitleCue>
         get() {
