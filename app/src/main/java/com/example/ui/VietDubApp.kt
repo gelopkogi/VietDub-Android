@@ -311,6 +311,9 @@ private fun VietDubTabContent(
             },
             onOriginalVolumeChange = viewModel::setOriginalAudioVolume,
             onDubbedVolumeChange = viewModel::setDubbedAudioVolume,
+            onDuckingReleaseMsChange = viewModel::setDuckingReleaseMs,
+            onDubbedSpeechSpeedChange = viewModel::setDubbedSpeechSpeed,
+            onAutoFitSpeechSpeedChange = viewModel::setAutoFitSpeechSpeed,
             onPickLocalVideo = onOpenLocalVideoPicker,
             onClearLocalVideo = viewModel::clearLocalVideoUri,
             onStartDubbingMp4 = {
