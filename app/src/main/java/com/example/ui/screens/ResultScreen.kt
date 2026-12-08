@@ -39,6 +39,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -75,7 +77,9 @@ import com.example.ui.theme.VietDubTextMuted
 import com.example.ui.theme.VietDubTextPrimary
 import com.example.ui.theme.VietDubTextSecondary
 import com.example.ui.theme.VietDubWarning
+import java.util.Locale
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 @Composable
 fun ResultScreen(
@@ -87,6 +91,9 @@ fun ResultScreen(
     onSaveSrtWithSaf: () -> Unit,
     onOriginalVolumeChange: (Float) -> Unit,
     onDubbedVolumeChange: (Float) -> Unit,
+    onDuckingReleaseMsChange: (Long) -> Unit,
+    onDubbedSpeechSpeedChange: (Float) -> Unit,
+    onAutoFitSpeechSpeedChange: (Boolean) -> Unit,
     onPickLocalVideo: () -> Unit,
     onClearLocalVideo: () -> Unit,
     onStartDubbingMp4: () -> Unit,
@@ -191,6 +198,9 @@ fun ResultScreen(
                         result = result,
                         onOriginalVolumeChange = onOriginalVolumeChange,
                         onDubbedVolumeChange = onDubbedVolumeChange,
+                        onDuckingReleaseMsChange = onDuckingReleaseMsChange,
+                        onDubbedSpeechSpeedChange = onDubbedSpeechSpeedChange,
+                        onAutoFitSpeechSpeedChange = onAutoFitSpeechSpeedChange,
                         onPickLocalVideo = onPickLocalVideo,
                         onClearLocalVideo = onClearLocalVideo,
                         onStartDubbingMp4 = onStartDubbingMp4,
@@ -477,6 +487,9 @@ private fun DubbingMp4Card(
     result: ResultUiState,
     onOriginalVolumeChange: (Float) -> Unit,
     onDubbedVolumeChange: (Float) -> Unit,
+    onDuckingReleaseMsChange: (Long) -> Unit,
+    onDubbedSpeechSpeedChange: (Float) -> Unit,
+    onAutoFitSpeechSpeedChange: (Boolean) -> Unit,
     onPickLocalVideo: () -> Unit,
     onClearLocalVideo: () -> Unit,
     onStartDubbingMp4: () -> Unit,
@@ -505,7 +518,7 @@ private fun DubbingMp4Card(
         }
 
         Text(
-            text = "Tạo giọng đọc tiếng Việt từng câu bằng Android TTS, tự giảm âm gốc khi đọc và ghép thành tệp .mp4.",
+            text = "Tạo giọng đọc tiếng Việt từng câu bằng Android TTS, tự giảm âm gốc khi đọc và bật lại 100% khi hết lời.",
             style = MaterialTheme.typography.bodySmall,
             color = VietDubTextSecondary,
         )
@@ -544,6 +557,40 @@ private fun DubbingMp4Card(
             )
         }
 
+        // Thanh chỉnh thời gian bật lại 100% âm gốc sau khi ngưng giọng đọc (100ms - 1500ms)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Thời gian bật lại 100% âm gốc (khi ngưng đọc)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VietDubTextPrimary,
+                )
+                Text(
+                    text = String.format(Locale.US, "%.2fs", result.duckingReleaseMs / 1000f),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = VietDubCyan,
+                )
+            }
+            Slider(
+                value = result.duckingReleaseMs.toFloat(),
+                onValueChange = { onDuckingReleaseMsChange((it / 50f).roundToLong() * 50L) },
+                valueRange = 100f..1500f,
+                enabled = !result.isDubbingMp4,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ducking_release_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = VietDubCyan,
+                    activeTrackColor = VietDubCyan,
+                    inactiveTrackColor = VietDubSurface2,
+                ),
+            )
+        }
+
         // Thanh chỉnh âm lượng giọng lồng tiếng
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
@@ -574,6 +621,82 @@ private fun DubbingMp4Card(
                     thumbColor = VietDubAccent,
                     activeTrackColor = VietDubAccent,
                     inactiveTrackColor = VietDubSurface2,
+                ),
+            )
+        }
+
+        // Thanh chỉnh tốc độ giọng đọc nền (0.8x - 2.0x)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Tốc độ giọng đọc tối thiểu",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VietDubTextPrimary,
+                )
+                Text(
+                    text = String.format(Locale.US, "%.2fx", result.dubbedSpeechSpeed),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = VietDubCyan,
+                )
+            }
+            Slider(
+                value = result.dubbedSpeechSpeed,
+                onValueChange = onDubbedSpeechSpeedChange,
+                valueRange = 0.8f..2.0f,
+                enabled = !result.isDubbingMp4,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dubbed_speed_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = VietDubCyan,
+                    activeTrackColor = VietDubCyan,
+                    inactiveTrackColor = VietDubSurface2,
+                ),
+            )
+        }
+
+        // Tự động tăng tốc từng câu để không bị trễ nhịp so với video gốc
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(VietDubSurface2)
+                .border(1.dp, VietDubBorder, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Tự tăng tốc khớp thời gian gốc",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VietDubTextPrimary,
+                )
+                Text(
+                    text = "Tự tăng tốc độ đọc (tối đa 2.0x) khi câu dịch dài hơn câu gốc để không bị trễ nhịp.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VietDubTextSecondary,
+                )
+            }
+            Switch(
+                checked = result.autoFitSpeechSpeed,
+                onCheckedChange = onAutoFitSpeechSpeedChange,
+                enabled = !result.isDubbingMp4,
+                modifier = Modifier.testTag("auto_fit_speed_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = VietDubOnAccent,
+                    checkedTrackColor = VietDubAccent,
+                    uncheckedThumbColor = VietDubTextSecondary,
+                    uncheckedTrackColor = VietDubSurface,
                 ),
             )
         }
