@@ -37,6 +37,8 @@ import com.example.ui.state.ResultUiState
 import com.example.ui.state.VietDubUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -705,44 +707,6 @@ class VietDubViewModel(
             var keepWorkDirForSaf = false
 
             try {
-                // 1. Lấy tệp video MP4 nguồn (từ máy hoặc tải bằng yt-dlp)
-                val sourceVideoFile = if (!localUriStr.isNullOrBlank()) {
-                    _uiState.update { s ->
-                        s.copy(
-                            result = s.result.copy(
-                                mp4Progress = 0.05f,
-                                mp4StatusMessage = "Đang đọc video nguồn từ thiết bị...",
-                            )
-                        )
-                    }
-                    videoDubbingExporter.copyLocalVideoToCache(
-                        uri = Uri.parse(localUriStr),
-                        targetDir = File(workDir, "src"),
-                    ).also {
-                        _uiState.update { s ->
-                            s.copy(result = s.result.copy(mp4Progress = 0.25f))
-                        }
-                    }
-                } else {
-                    videoDubbingExporter.downloadSourceMp4(
-                        url = sourceUrl,
-                        targetDir = File(workDir, "src"),
-                        onProgress = { frac, msg ->
-                            _uiState.update { s ->
-                                s.copy(
-                                    result = s.result.copy(
-                                        mp4Progress = (frac * 0.25f).coerceIn(0.01f, 0.25f),
-                                        mp4StatusMessage = msg,
-                                    )
-                                )
-                            }
-                        },
-                    )
-                }
-
-                coroutineContext.ensureActive()
-
-                // 2. Tạo tệp WAV giọng đọc từng câu bằng AndroidSystemTtsProvider.synthesizeToFile
                 val cuesToDub = result.cues.filter {
                     it.translatedText.ifBlank { it.originalText }.isNotBlank()
                 }
@@ -750,35 +714,75 @@ class VietDubViewModel(
                     throw VietDubException.ExtractorFailed("Không có câu phụ đề hợp lệ để tạo giọng đọc.")
                 }
 
-                val ttsDir = File(workDir, "tts").apply { mkdirs() }
-                val segments = mutableListOf<DubbedAudioSegment>()
-                for ((idx, cue) in cuesToDub.withIndex()) {
-                    coroutineContext.ensureActive()
-                    val textToSpeak = cue.translatedText.ifBlank { cue.originalText }.trim()
-                    val wavOut = File(ttsDir, "cue_${cue.index}_${idx}.wav")
-                    val progress = 0.25f + 0.40f * (idx.toFloat() / cuesToDub.size.toFloat())
+                // Chạy song song: tải/đọc video nguồn & tạo giọng đọc WAV từng câu bằng Android TTS
+                var videoFrac = 0f
+                var ttsFrac = 0f
+                fun updatePrepProgress(msg: String) {
+                    val combined = 0.02f + (videoFrac * 0.25f) + (ttsFrac * 0.38f)
                     _uiState.update { s ->
                         s.copy(
                             result = s.result.copy(
-                                mp4Progress = progress,
-                                mp4StatusMessage = "Đang tạo giọng đọc câu ${idx + 1}/${cuesToDub.size}...",
+                                mp4Progress = combined.coerceIn(0.02f, 0.65f),
+                                mp4StatusMessage = msg,
                             )
                         )
                     }
-                    val wavPath = ttsProvider.synthesizeToFile(
-                        text = textToSpeak,
-                        voice = selectedVoice,
-                        speechRate = 1.0f,
-                        outputFilePath = wavOut.absolutePath,
-                    )
-                    segments.add(
-                        DubbedAudioSegment(
-                            cueIndex = cue.index,
-                            startMs = cue.startMs,
-                            endMs = cue.endMs,
-                            audioFilePath = wavPath,
-                        )
-                    )
+                }
+
+                val (sourceVideoFile, segments) = coroutineScope {
+                    val videoDeferred = async {
+                        if (!localUriStr.isNullOrBlank()) {
+                            updatePrepProgress("Đang đọc video nguồn từ thiết bị...")
+                            videoDubbingExporter.copyLocalVideoToCache(
+                                uri = Uri.parse(localUriStr),
+                                targetDir = File(workDir, "src"),
+                            ).also {
+                                videoFrac = 1f
+                                updatePrepProgress("Đã nạp video nguồn. Đang hoàn tất tạo giọng đọc...")
+                            }
+                        } else {
+                            videoDubbingExporter.downloadSourceMp4(
+                                url = sourceUrl,
+                                targetDir = File(workDir, "src"),
+                                onProgress = { frac, msg ->
+                                    videoFrac = frac.coerceIn(0f, 1f)
+                                    updatePrepProgress(msg)
+                                },
+                            ).also {
+                                videoFrac = 1f
+                            }
+                        }
+                    }
+
+                    val ttsDeferred = async {
+                        val ttsDir = File(workDir, "tts").apply { mkdirs() }
+                        val list = ArrayList<DubbedAudioSegment>(cuesToDub.size)
+                        for ((idx, cue) in cuesToDub.withIndex()) {
+                            coroutineContext.ensureActive()
+                            val textToSpeak = cue.translatedText.ifBlank { cue.originalText }.trim()
+                            val wavOut = File(ttsDir, "cue_${cue.index}_${idx}.wav")
+                            ttsFrac = idx.toFloat() / cuesToDub.size.toFloat()
+                            updatePrepProgress("Đang tạo giọng đọc câu ${idx + 1}/${cuesToDub.size}...")
+                            val wavPath = ttsProvider.synthesizeToFile(
+                                text = textToSpeak,
+                                voice = selectedVoice,
+                                speechRate = 1.0f,
+                                outputFilePath = wavOut.absolutePath,
+                            )
+                            list.add(
+                                DubbedAudioSegment(
+                                    cueIndex = cue.index,
+                                    startMs = cue.startMs,
+                                    endMs = cue.endMs,
+                                    audioFilePath = wavPath,
+                                )
+                            )
+                        }
+                        ttsFrac = 1f
+                        list
+                    }
+
+                    videoDeferred.await() to ttsDeferred.await()
                 }
 
                 coroutineContext.ensureActive()
