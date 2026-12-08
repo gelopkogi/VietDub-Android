@@ -1,6 +1,7 @@
 package com.example.data.tts
 
 import android.content.Context
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
@@ -11,15 +12,16 @@ import com.example.domain.model.VoiceOption
 import com.example.domain.model.VoiceProviderType
 import com.example.domain.provider.TtsProvider
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Giọng đọc miễn phí tích hợp sẵn trên điện thoại Android (TextToSpeech).
- * Giai đoạn 1 dùng để liệt kê giọng tiếng Việt có trên máy và hỗ trợ nút Nghe thử.
- * Giai đoạn 2 sẽ mở rộng thêm xuất tệp âm thanh & giọng miễn phí trực tuyến (Nam Minh, Hoài My).
- */
 class AndroidSystemTtsProvider(
     private val appContext: Context,
 ) : TtsProvider {
@@ -30,6 +32,9 @@ class AndroidSystemTtsProvider(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val initDeferred = CompletableDeferred<Boolean>()
+    private val synthMutex = Mutex()
+    private val pendingSyntheses = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
     private var tts: TextToSpeech? = null
     private var isReady = false
     private var cachedNativeVoices: Map<String, Voice> = emptyMap()
@@ -60,20 +65,37 @@ class AndroidSystemTtsProvider(
     private fun attachListener() {
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
-                mainHandler.post { activeCallback?.invoke(true) }
+                if (utteranceId?.startsWith("preview_") == true) {
+                    mainHandler.post { activeCallback?.invoke(true) }
+                }
             }
 
             override fun onDone(utteranceId: String?) {
-                mainHandler.post { activeCallback?.invoke(false) }
+                if (utteranceId != null) {
+                    pendingSyntheses.remove(utteranceId)?.complete(true)
+                }
+                if (utteranceId?.startsWith("preview_") == true) {
+                    mainHandler.post { activeCallback?.invoke(false) }
+                }
             }
 
             @Deprecated("Deprecated in Android API")
             override fun onError(utteranceId: String?) {
-                mainHandler.post { activeCallback?.invoke(false) }
+                if (utteranceId != null) {
+                    pendingSyntheses.remove(utteranceId)?.complete(false)
+                }
+                if (utteranceId?.startsWith("preview_") == true) {
+                    mainHandler.post { activeCallback?.invoke(false) }
+                }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                mainHandler.post { activeCallback?.invoke(false) }
+                if (utteranceId != null) {
+                    pendingSyntheses.remove(utteranceId)?.complete(false)
+                }
+                if (utteranceId?.startsWith("preview_") == true) {
+                    mainHandler.post { activeCallback?.invoke(false) }
+                }
             }
         })
     }
@@ -120,7 +142,6 @@ class AndroidSystemTtsProvider(
             )
         }
 
-        // Hiển thị rõ 2 giọng miễn phí trực tuyến sẽ mở ở Giai đoạn 2
         val stage2PreviewVoices = listOf(
             VoiceOption(
                 id = "edge_vi_namminh",
@@ -128,7 +149,7 @@ class AndroidSystemTtsProvider(
                 languageTag = "vi-VN",
                 providerType = VoiceProviderType.FREE_ONLINE_EDGE_STAGE2,
                 isAvailableNow = false,
-                badge = "Miễn phí trực tuyến · GĐ2",
+                badge = "Miễn phí trực tuyến · Sắp có",
             ),
             VoiceOption(
                 id = "edge_vi_hoaimy",
@@ -136,7 +157,7 @@ class AndroidSystemTtsProvider(
                 languageTag = "vi-VN",
                 providerType = VoiceProviderType.FREE_ONLINE_EDGE_STAGE2,
                 isAvailableNow = false,
-                badge = "Miễn phí trực tuyến · GĐ2",
+                badge = "Miễn phí trực tuyến · Sắp có",
             ),
         )
 
@@ -158,13 +179,7 @@ class AndroidSystemTtsProvider(
         mainHandler.post {
             runCatching {
                 engine.stop()
-                val native = cachedNativeVoices[voice.id]
-                if (native != null) {
-                    engine.voice = native
-                } else {
-                    engine.language = Locale("vi", "VN")
-                }
-                engine.setSpeechRate(1.0f)
+                applyVoice(engine, voice, 1.0f)
                 val utteranceId = "preview_${UUID.randomUUID()}"
                 val speakResult = engine.speak(sampleText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
                 if (speakResult != TextToSpeech.SUCCESS) {
@@ -188,13 +203,70 @@ class AndroidSystemTtsProvider(
         voice: VoiceOption,
         speechRate: Float,
         outputFilePath: String,
-    ): String {
-        throw VietDubException.FeaturePendingStage(
-            "Xuất tệp âm thanh lồng tiếng từng câu sẽ được kích hoạt ở Giai đoạn 2."
-        )
+    ): String = synthMutex.withLock {
+        val ready = withTimeoutOrNull(5000L) { initDeferred.await() } == true
+        val engine = tts
+        if (!ready || !isReady || engine == null) {
+            throw VietDubException.ExtractorFailed(
+                "Bộ đọc giọng nói Android TTS chưa sẵn sàng trên thiết bị. Hãy kiểm tra cài đặt Text-to-Speech tiếng Việt."
+            )
+        }
+
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) {
+            throw VietDubException.ExtractorFailed("Nội dung câu cần đọc bị trống.")
+        }
+
+        val outFile = File(outputFilePath)
+        outFile.parentFile?.mkdirs()
+        if (outFile.exists()) outFile.delete()
+
+        val utteranceId = "synth_${UUID.randomUUID()}"
+        val doneDeferred = CompletableDeferred<Boolean>()
+        pendingSyntheses[utteranceId] = doneDeferred
+
+        val startResult = withContext(Dispatchers.Main) {
+            runCatching {
+                applyVoice(engine, voice, speechRate.coerceIn(0.6f, 2.0f))
+                val params = Bundle().apply {
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+                }
+                engine.synthesizeToFile(cleanText, params, outFile, utteranceId)
+            }.getOrDefault(TextToSpeech.ERROR)
+        }
+
+        if (startResult != TextToSpeech.SUCCESS) {
+            pendingSyntheses.remove(utteranceId)
+            throw VietDubException.ExtractorFailed(
+                "Không thể tạo âm thanh TTS cho câu: \"${cleanText.take(40)}\"."
+            )
+        }
+
+        val succeeded = withTimeoutOrNull(25_000L) { doneDeferred.await() } == true
+        pendingSyntheses.remove(utteranceId)
+
+        if (!succeeded || !outFile.exists() || outFile.length() <= 44L) {
+            throw VietDubException.ExtractorFailed(
+                "Tạo âm thanh TTS thất bại hoặc quá thời gian cho câu: \"${cleanText.take(40)}\"."
+            )
+        }
+
+        outFile.absolutePath
+    }
+
+    private fun applyVoice(engine: TextToSpeech, voice: VoiceOption, speechRate: Float) {
+        val native = cachedNativeVoices[voice.id]
+        if (native != null) {
+            engine.voice = native
+        } else {
+            engine.language = Locale("vi", "VN")
+        }
+        engine.setSpeechRate(speechRate)
     }
 
     override fun release() {
+        pendingSyntheses.values.forEach { it.complete(false) }
+        pendingSyntheses.clear()
         mainHandler.post {
             runCatching {
                 tts?.stop()

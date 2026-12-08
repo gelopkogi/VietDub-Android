@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.media.AndroidNativeMediaMuxer
+import com.example.data.media.VideoDubbingExporter
 import com.example.data.storage.SettingsRepository
 import com.example.data.storage.SrtFileExporter
 import com.example.data.subtitle.CompositeSubtitleExtractor
@@ -13,14 +15,15 @@ import com.example.data.subtitle.YouTubeInnerTubeExtractor
 import com.example.data.subtitle.YoutubeDlSubtitleExtractor
 import com.example.data.translation.FreeGoogleTranslationProvider
 import com.example.data.tts.AndroidSystemTtsProvider
+import com.example.domain.model.DubbedAudioSegment
 import com.example.domain.model.InputSourceTab
 import com.example.domain.model.ResultDisplayMode
 import com.example.domain.model.SrtExportMode
 import com.example.domain.model.VideoMetadata
 import com.example.domain.model.VietDubException
 import com.example.domain.model.VoiceOption
+import com.example.domain.model.VoiceProviderType
 import com.example.domain.provider.MediaMuxer
-import com.example.domain.provider.PendingMediaMuxer
 import com.example.domain.provider.PendingOfflineSttProvider
 import com.example.domain.provider.SpeechToTextProvider
 import com.example.domain.provider.SubtitleExtractor
@@ -34,12 +37,14 @@ import com.example.ui.state.ResultUiState
 import com.example.ui.state.VietDubUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 class VietDubViewModel(
@@ -50,12 +55,17 @@ class VietDubViewModel(
     private val mediaMuxer: MediaMuxer,
     private val settingsRepository: SettingsRepository,
     private val srtFileExporter: SrtFileExporter,
+    private val videoDubbingExporter: VideoDubbingExporter,
+    private val cacheRootDir: File,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(VietDubUiState())
     val uiState: StateFlow<VietDubUiState> = _uiState.asStateFlow()
 
     private var activeJob: Job? = null
+    private var mp4DubbingJob: Job? = null
+    private var pendingDubbedMp4File: File? = null
+    private var activeDubbingWorkDir: File? = null
 
     init {
         observeSettings()
@@ -615,6 +625,350 @@ class VietDubViewModel(
         }
     }
 
+    fun setOriginalAudioVolume(volume: Float) {
+        _uiState.update {
+            it.copy(result = it.result.copy(originalAudioVolume = volume.coerceIn(0f, 1f)))
+        }
+    }
+
+    fun setDubbedAudioVolume(volume: Float) {
+        _uiState.update {
+            it.copy(result = it.result.copy(dubbedAudioVolume = volume.coerceIn(0f, 2f)))
+        }
+    }
+
+    fun selectLocalVideoUri(uri: Uri) {
+        val displayName = videoDubbingExporter.queryDisplayName(uri) ?: "video_cuc_bo.mp4"
+        _uiState.update {
+            it.copy(
+                result = it.result.copy(
+                    selectedLocalVideoUri = uri.toString(),
+                    selectedLocalVideoName = displayName,
+                ),
+                snackbarMessage = "Đã chọn video nguồn: $displayName",
+            )
+        }
+    }
+
+    fun clearLocalVideoUri() {
+        _uiState.update {
+            it.copy(
+                result = it.result.copy(
+                    selectedLocalVideoUri = null,
+                    selectedLocalVideoName = null,
+                )
+            )
+        }
+    }
+
+    fun startDubbingMp4Export(onNeedSafFallback: (suggestedFileName: String) -> Unit) {
+        val state = _uiState.value
+        val result = state.result
+        if (result.isDubbingMp4 || result.cues.isEmpty()) return
+
+        val localUriStr = result.selectedLocalVideoUri
+        val sourceUrl = result.metadata?.sourceUrl.orEmpty()
+        if (localUriStr.isNullOrBlank() && sourceUrl.isBlank()) {
+            _uiState.update {
+                it.copy(snackbarMessage = "Hãy chọn tệp video .mp4 từ máy hoặc dịch từ liên kết video để xuất MP4.")
+            }
+            return
+        }
+
+        val selectedVoice = state.availableVoices.firstOrNull {
+            it.id == state.settings.selectedVoiceId && it.isAvailableNow
+        } ?: state.availableVoices.firstOrNull { it.isAvailableNow }
+            ?: VoiceOption(
+                id = AndroidSystemTtsProvider.DEFAULT_ANDROID_VOICE_ID,
+                name = "Giọng tiếng Việt mặc định (Android)",
+                languageTag = "vi-VN",
+                providerType = VoiceProviderType.ANDROID_SYSTEM_TTS,
+                isAvailableNow = true,
+                badge = "Miễn phí · Có sẵn",
+            )
+
+        cancelDubbingInternal()
+
+        _uiState.update {
+            it.copy(
+                result = it.result.copy(
+                    isDubbingMp4 = true,
+                    mp4Progress = 0.01f,
+                    mp4StatusMessage = "Đang chuẩn bị xuất video lồng tiếng MP4...",
+                )
+            )
+        }
+
+        mp4DubbingJob = viewModelScope.launch {
+            val workDir = File(cacheRootDir, "dub_export_${System.currentTimeMillis()}").apply { mkdirs() }
+            activeDubbingWorkDir = workDir
+            var keepWorkDirForSaf = false
+
+            try {
+                // 1. Lấy tệp video MP4 nguồn (từ máy hoặc tải bằng yt-dlp)
+                val sourceVideoFile = if (!localUriStr.isNullOrBlank()) {
+                    _uiState.update { s ->
+                        s.copy(
+                            result = s.result.copy(
+                                mp4Progress = 0.05f,
+                                mp4StatusMessage = "Đang đọc video nguồn từ thiết bị...",
+                            )
+                        )
+                    }
+                    videoDubbingExporter.copyLocalVideoToCache(
+                        uri = Uri.parse(localUriStr),
+                        targetDir = File(workDir, "src"),
+                    ).also {
+                        _uiState.update { s ->
+                            s.copy(result = s.result.copy(mp4Progress = 0.25f))
+                        }
+                    }
+                } else {
+                    videoDubbingExporter.downloadSourceMp4(
+                        url = sourceUrl,
+                        targetDir = File(workDir, "src"),
+                        onProgress = { frac, msg ->
+                            _uiState.update { s ->
+                                s.copy(
+                                    result = s.result.copy(
+                                        mp4Progress = (frac * 0.25f).coerceIn(0.01f, 0.25f),
+                                        mp4StatusMessage = msg,
+                                    )
+                                )
+                            }
+                        },
+                    )
+                }
+
+                coroutineContext.ensureActive()
+
+                // 2. Tạo tệp WAV giọng đọc từng câu bằng AndroidSystemTtsProvider.synthesizeToFile
+                val cuesToDub = result.cues.filter {
+                    it.translatedText.ifBlank { it.originalText }.isNotBlank()
+                }
+                if (cuesToDub.isEmpty()) {
+                    throw VietDubException.ExtractorFailed("Không có câu phụ đề hợp lệ để tạo giọng đọc.")
+                }
+
+                val ttsDir = File(workDir, "tts").apply { mkdirs() }
+                val segments = mutableListOf<DubbedAudioSegment>()
+                for ((idx, cue) in cuesToDub.withIndex()) {
+                    coroutineContext.ensureActive()
+                    val textToSpeak = cue.translatedText.ifBlank { cue.originalText }.trim()
+                    val wavOut = File(ttsDir, "cue_${cue.index}_${idx}.wav")
+                    val progress = 0.25f + 0.40f * (idx.toFloat() / cuesToDub.size.toFloat())
+                    _uiState.update { s ->
+                        s.copy(
+                            result = s.result.copy(
+                                mp4Progress = progress,
+                                mp4StatusMessage = "Đang tạo giọng đọc câu ${idx + 1}/${cuesToDub.size}...",
+                            )
+                        )
+                    }
+                    val wavPath = ttsProvider.synthesizeToFile(
+                        text = textToSpeak,
+                        voice = selectedVoice,
+                        speechRate = 1.0f,
+                        outputFilePath = wavOut.absolutePath,
+                    )
+                    segments.add(
+                        DubbedAudioSegment(
+                            cueIndex = cue.index,
+                            startMs = cue.startMs,
+                            endMs = cue.endMs,
+                            audioFilePath = wavPath,
+                        )
+                    )
+                }
+
+                coroutineContext.ensureActive()
+
+                // 3. Trộn âm gốc (auto-ducking) + giọng lồng tiếng và ghép MP4 bằng AndroidNativeMediaMuxer
+                val outputMp4 = File(workDir, "dubbed_output.mp4")
+                _uiState.update { s ->
+                    s.copy(
+                        result = s.result.copy(
+                            mp4Progress = 0.65f,
+                            mp4StatusMessage = "Đang trộn âm thanh và ghép video MP4...",
+                        )
+                    )
+                }
+                mediaMuxer.muxDubbedVideo(
+                    videoPath = sourceVideoFile.absolutePath,
+                    originalAudioVolume = result.originalAudioVolume,
+                    dubbedAudioVolume = result.dubbedAudioVolume,
+                    duckingReleaseMs = 500L,
+                    segments = segments,
+                    outputPath = outputMp4.absolutePath,
+                    onProgress = { p ->
+                        _uiState.update { s ->
+                            s.copy(
+                                result = s.result.copy(
+                                    mp4Progress = 0.65f + p * 0.30f,
+                                    mp4StatusMessage = "Đang ghép âm thanh & hình ảnh (${(p * 100).toInt()}%)...",
+                                )
+                            )
+                        }
+                    },
+                )
+
+                coroutineContext.ensureActive()
+
+                // 4. Lưu vào Movies/VietDub (Android 10+) hoặc mở SAF
+                _uiState.update { s ->
+                    s.copy(
+                        result = s.result.copy(
+                            mp4Progress = 0.97f,
+                            mp4StatusMessage = "Đang lưu tệp video MP4...",
+                        )
+                    )
+                }
+                val title = result.metadata?.title ?: "vietdub_video"
+                val mediaStoreResult = videoDubbingExporter.saveMp4DirectlyToMovies(outputMp4, title)
+                if (mediaStoreResult == null) {
+                    keepWorkDirForSaf = true
+                    pendingDubbedMp4File = outputMp4
+                    _uiState.update { s ->
+                        s.copy(
+                            result = s.result.copy(
+                                isDubbingMp4 = false,
+                                mp4Progress = 1.0f,
+                                mp4StatusMessage = "",
+                            )
+                        )
+                    }
+                    onNeedSafFallback(videoDubbingExporter.buildSuggestedMp4FileName(title))
+                } else {
+                    mediaStoreResult.onSuccess { savedPath ->
+                        _uiState.update { s ->
+                            s.copy(
+                                result = s.result.copy(
+                                    isDubbingMp4 = false,
+                                    mp4Progress = 1.0f,
+                                    mp4StatusMessage = "",
+                                    lastSavedMp4Location = savedPath,
+                                ),
+                                snackbarMessage = "Đã xuất video lồng tiếng vào $savedPath",
+                            )
+                        }
+                    }.onFailure { err ->
+                        keepWorkDirForSaf = true
+                        pendingDubbedMp4File = outputMp4
+                        _uiState.update { s ->
+                            s.copy(
+                                result = s.result.copy(
+                                    isDubbingMp4 = false,
+                                    mp4Progress = 0f,
+                                    mp4StatusMessage = "",
+                                ),
+                                snackbarMessage = "Không lưu trực tiếp được (${err.message}). Vui lòng chọn thư mục lưu.",
+                            )
+                        }
+                        onNeedSafFallback(videoDubbingExporter.buildSuggestedMp4FileName(title))
+                    }
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { s ->
+                    s.copy(
+                        result = s.result.copy(
+                            isDubbingMp4 = false,
+                            mp4Progress = 0f,
+                            mp4StatusMessage = "",
+                        ),
+                        snackbarMessage = "Đã hủy xuất video lồng tiếng MP4.",
+                    )
+                }
+            } catch (e: Exception) {
+                val msg = (e as? VietDubException)?.userMessage
+                    ?: e.message
+                    ?: "Không thể xuất video lồng tiếng MP4."
+                _uiState.update { s ->
+                    s.copy(
+                        result = s.result.copy(
+                            isDubbingMp4 = false,
+                            mp4Progress = 0f,
+                            mp4StatusMessage = "",
+                        ),
+                        snackbarMessage = "Lỗi xuất MP4: $msg",
+                    )
+                }
+            } finally {
+                if (!keepWorkDirForSaf) {
+                    runCatching { workDir.deleteRecursively() }
+                    if (activeDubbingWorkDir == workDir) {
+                        activeDubbingWorkDir = null
+                    }
+                }
+            }
+        }
+    }
+
+    fun exportDubbedMp4ToSafUri(uri: Uri) {
+        val sourceFile = pendingDubbedMp4File
+        if (sourceFile == null || !sourceFile.exists()) {
+            _uiState.update { it.copy(snackbarMessage = "Không tìm thấy tệp MP4 tạm để lưu.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    result = it.result.copy(
+                        isDubbingMp4 = true,
+                        mp4StatusMessage = "Đang lưu tệp video MP4...",
+                    )
+                )
+            }
+            val outcome = videoDubbingExporter.saveMp4ToSafUri(sourceFile, uri)
+            outcome.onSuccess { savedName ->
+                pendingDubbedMp4File = null
+                runCatching { activeDubbingWorkDir?.deleteRecursively() }
+                activeDubbingWorkDir = null
+                _uiState.update {
+                    it.copy(
+                        result = it.result.copy(
+                            isDubbingMp4 = false,
+                            mp4Progress = 1.0f,
+                            mp4StatusMessage = "",
+                            lastSavedMp4Location = savedName,
+                        ),
+                        snackbarMessage = "Đã lưu video lồng tiếng: $savedName",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        result = it.result.copy(isDubbingMp4 = false, mp4StatusMessage = ""),
+                        snackbarMessage = "Lỗi khi lưu tệp MP4: ${err.message ?: "Không ghi được tệp."}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelDubbingMp4Export() {
+        if (!_uiState.value.result.isDubbingMp4) return
+        cancelDubbingInternal()
+        _uiState.update {
+            it.copy(
+                result = it.result.copy(
+                    isDubbingMp4 = false,
+                    mp4Progress = 0f,
+                    mp4StatusMessage = "",
+                ),
+                snackbarMessage = "Đã hủy xuất video lồng tiếng MP4.",
+            )
+        }
+    }
+
+    private fun cancelDubbingInternal() {
+        videoDubbingExporter.cancelActive()
+        mp4DubbingJob?.cancel()
+        mp4DubbingJob = null
+        pendingDubbedMp4File = null
+        runCatching { activeDubbingWorkDir?.deleteRecursively() }
+        activeDubbingWorkDir = null
+    }
+
     fun consumeSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
@@ -633,6 +987,7 @@ class VietDubViewModel(
     override fun onCleared() {
         super.onCleared()
         cancelPreviousQuietly()
+        cancelDubbingInternal()
         ttsProvider.release()
     }
 
@@ -671,9 +1026,11 @@ class VietDubViewModel(
                         speechToTextProvider = PendingOfflineSttProvider(),
                         translationProvider = FreeGoogleTranslationProvider(httpClient),
                         ttsProvider = AndroidSystemTtsProvider(context),
-                        mediaMuxer = PendingMediaMuxer(),
+                        mediaMuxer = AndroidNativeMediaMuxer(),
                         settingsRepository = settingsRepo,
                         srtFileExporter = SrtFileExporter(context),
+                        videoDubbingExporter = VideoDubbingExporter(context),
+                        cacheRootDir = context.cacheDir,
                     )
                     vm.viewModelScope.launch {
                         settingsRepo.settingsFlow.collect { preferYtDlpCache = it.preferYoutubeDlForYouTube }

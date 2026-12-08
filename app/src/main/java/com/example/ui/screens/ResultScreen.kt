@@ -24,16 +24,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -61,6 +66,7 @@ import com.example.ui.theme.VietDubBg
 import com.example.ui.theme.VietDubBorder
 import com.example.ui.theme.VietDubBorderActive
 import com.example.ui.theme.VietDubCyan
+import com.example.ui.theme.VietDubDanger
 import com.example.ui.theme.VietDubOnAccent
 import com.example.ui.theme.VietDubSelected
 import com.example.ui.theme.VietDubSurface
@@ -69,6 +75,7 @@ import com.example.ui.theme.VietDubTextMuted
 import com.example.ui.theme.VietDubTextPrimary
 import com.example.ui.theme.VietDubTextSecondary
 import com.example.ui.theme.VietDubWarning
+import kotlin.math.roundToInt
 
 @Composable
 fun ResultScreen(
@@ -78,6 +85,12 @@ fun ResultScreen(
     onExportModeChange: (SrtExportMode) -> Unit,
     onQuickSaveSrt: () -> Unit,
     onSaveSrtWithSaf: () -> Unit,
+    onOriginalVolumeChange: (Float) -> Unit,
+    onDubbedVolumeChange: (Float) -> Unit,
+    onPickLocalVideo: () -> Unit,
+    onClearLocalVideo: () -> Unit,
+    onStartDubbingMp4: () -> Unit,
+    onCancelDubbingMp4: () -> Unit,
     onGoToHome: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -169,6 +182,19 @@ fun ResultScreen(
                         onExportModeChange = onExportModeChange,
                         onQuickSaveSrt = onQuickSaveSrt,
                         onSaveSrtWithSaf = onSaveSrtWithSaf,
+                    )
+                }
+
+                // Khối xuất video lồng tiếng (.mp4) trực tiếp trên máy
+                item(key = "dubbing_mp4_card") {
+                    DubbingMp4Card(
+                        result = result,
+                        onOriginalVolumeChange = onOriginalVolumeChange,
+                        onDubbedVolumeChange = onDubbedVolumeChange,
+                        onPickLocalVideo = onPickLocalVideo,
+                        onClearLocalVideo = onClearLocalVideo,
+                        onStartDubbingMp4 = onStartDubbingMp4,
+                        onCancelDubbingMp4 = onCancelDubbingMp4,
                     )
                 }
 
@@ -439,6 +465,292 @@ private fun ExportSrtCard(
         if (!lastSavedLocation.isNullOrBlank()) {
             Text(
                 text = "Đã lưu gần nhất: $lastSavedLocation",
+                style = MaterialTheme.typography.bodySmall,
+                color = VietDubAccent,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DubbingMp4Card(
+    result: ResultUiState,
+    onOriginalVolumeChange: (Float) -> Unit,
+    onDubbedVolumeChange: (Float) -> Unit,
+    onPickLocalVideo: () -> Unit,
+    onClearLocalVideo: () -> Unit,
+    onStartDubbingMp4: () -> Unit,
+    onCancelDubbingMp4: () -> Unit,
+) {
+    TonalFlatCard(
+        containerColor = VietDubSurface,
+        borderColor = VietDubBorderActive,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Xuất video lồng tiếng (.mp4)",
+                style = MaterialTheme.typography.titleMedium,
+                color = VietDubTextPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            StatusPill(
+                text = "Trực tiếp trên máy",
+                containerColor = VietDubSelected,
+                contentColor = VietDubCyan,
+            )
+        }
+
+        Text(
+            text = "Tạo giọng đọc tiếng Việt từng câu bằng Android TTS, tự giảm âm gốc khi đọc và ghép thành tệp .mp4.",
+            style = MaterialTheme.typography.bodySmall,
+            color = VietDubTextSecondary,
+        )
+
+        // Thanh chỉnh âm lượng gốc khi có giọng lồng tiếng (Auto-ducking)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Âm lượng gốc (khi đọc lồng tiếng)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VietDubTextPrimary,
+                )
+                Text(
+                    text = "${(result.originalAudioVolume * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = VietDubCyan,
+                )
+            }
+            Slider(
+                value = result.originalAudioVolume,
+                onValueChange = onOriginalVolumeChange,
+                valueRange = 0f..1f,
+                enabled = !result.isDubbingMp4,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("original_volume_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = VietDubCyan,
+                    activeTrackColor = VietDubCyan,
+                    inactiveTrackColor = VietDubSurface2,
+                ),
+            )
+        }
+
+        // Thanh chỉnh âm lượng giọng lồng tiếng
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Âm lượng giọng lồng tiếng",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VietDubTextPrimary,
+                )
+                Text(
+                    text = "${(result.dubbedAudioVolume * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = VietDubAccent,
+                )
+            }
+            Slider(
+                value = result.dubbedAudioVolume,
+                onValueChange = onDubbedVolumeChange,
+                valueRange = 0.2f..2.0f,
+                enabled = !result.isDubbingMp4,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dubbed_volume_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = VietDubAccent,
+                    activeTrackColor = VietDubAccent,
+                    inactiveTrackColor = VietDubSurface2,
+                ),
+            )
+        }
+
+        // Chọn video MP4 từ máy (bắt buộc nếu nhập từ .srt/bản chép lời, hoặc tùy chọn thay cho tải từ URL)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(
+                onClick = onPickLocalVideo,
+                enabled = !result.isDubbingMp4,
+                modifier = Modifier
+                    .heightIn(min = 46.dp)
+                    .testTag("pick_local_video_button"),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, VietDubBorderActive),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = VietDubSurface2,
+                    contentColor = VietDubCyan,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.VideoFile,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Chọn video từ máy (.mp4)")
+            }
+
+            if (!result.selectedLocalVideoName.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(VietDubSelected)
+                        .border(1.dp, VietDubBorderActive, RoundedCornerShape(10.dp))
+                        .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = result.selectedLocalVideoName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VietDubAccent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = onClearLocalVideo,
+                        enabled = !result.isDubbingMp4,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Bỏ chọn video cục bộ",
+                            tint = VietDubAccent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (result.selectedLocalVideoName.isNullOrBlank() && !result.hasSourceUrl) {
+            Text(
+                text = "Phụ đề được nhập từ tệp/bản chép lời. Hãy chọn tệp video .mp4 trên máy để ghép lồng tiếng.",
+                style = MaterialTheme.typography.bodySmall,
+                color = VietDubWarning,
+            )
+        }
+
+        // Thanh tiến trình khi đang ghép MP4
+        if (result.isDubbingMp4) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(VietDubSurface2)
+                    .border(1.dp, VietDubBorder, RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = result.mp4StatusMessage.ifBlank { "Đang xử lý video lồng tiếng..." },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VietDubTextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                    )
+                    Text(
+                        text = "${(result.mp4Progress.coerceIn(0f, 1f) * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = VietDubCyan,
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { result.mp4Progress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = VietDubAccent,
+                    trackColor = VietDubSurface,
+                )
+            }
+        }
+
+        // Nút Xuất MP4 & Nút Hủy
+        val canStartDubbing = !result.isDubbingMp4 &&
+            (result.hasSourceUrl || !result.selectedLocalVideoUri.isNullOrBlank())
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Button(
+                onClick = onStartDubbingMp4,
+                enabled = canStartDubbing,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("export_mp4_button"),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VietDubAccent,
+                    contentColor = VietDubOnAccent,
+                    disabledContainerColor = VietDubSurface2,
+                    disabledContentColor = VietDubTextMuted,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Movie,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(if (result.isDubbingMp4) "Đang xuất MP4..." else "Ghép & Xuất MP4")
+            }
+
+            if (result.isDubbingMp4) {
+                OutlinedButton(
+                    onClick = onCancelDubbingMp4,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("cancel_mp4_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, VietDubDanger),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = VietDubSurface2,
+                        contentColor = VietDubDanger,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Hủy")
+                }
+            }
+        }
+
+        if (!result.lastSavedMp4Location.isNullOrBlank()) {
+            Text(
+                text = "Đã lưu video MP4: ${result.lastSavedMp4Location}",
                 style = MaterialTheme.typography.bodySmall,
                 color = VietDubAccent,
             )

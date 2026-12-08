@@ -103,6 +103,24 @@ fun VietDubApp(
         }
     }
 
+    // SAF chọn video MP4 cục bộ trên máy để ghép lồng tiếng
+    val openLocalVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.selectLocalVideoUri(uri)
+        }
+    }
+
+    // SAF chọn vị trí lưu tệp video lồng tiếng .mp4
+    val createMp4Launcher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/mp4")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportDubbedMp4ToSafUri(uri)
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -164,6 +182,12 @@ fun VietDubApp(
                         onLaunchSafSave = { suggestedName ->
                             createSrtLauncher.launch(suggestedName)
                         },
+                        onOpenLocalVideoPicker = {
+                            openLocalVideoLauncher.launch(arrayOf("video/mp4", "video/*"))
+                        },
+                        onLaunchMp4SafSave = { suggestedName ->
+                            createMp4Launcher.launch(suggestedName)
+                        },
                         modifier = Modifier.padding(innerPadding),
                     )
                 }
@@ -224,6 +248,12 @@ fun VietDubApp(
                     onLaunchSafSave = { suggestedName ->
                         createSrtLauncher.launch(suggestedName)
                     },
+                    onOpenLocalVideoPicker = {
+                        openLocalVideoLauncher.launch(arrayOf("video/mp4", "video/*"))
+                    },
+                    onLaunchMp4SafSave = { suggestedName ->
+                        createMp4Launcher.launch(suggestedName)
+                    },
                     modifier = Modifier.padding(innerPadding),
                 )
             }
@@ -237,6 +267,8 @@ private fun VietDubTabContent(
     viewModel: VietDubViewModel,
     onOpenSubtitlePicker: () -> Unit,
     onLaunchSafSave: (String) -> Unit,
+    onOpenLocalVideoPicker: () -> Unit,
+    onLaunchMp4SafSave: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     when (uiState.currentTab) {
@@ -277,6 +309,14 @@ private fun VietDubTabContent(
             onSaveSrtWithSaf = {
                 onLaunchSafSave(viewModel.getSuggestedExportFileName())
             },
+            onOriginalVolumeChange = viewModel::setOriginalAudioVolume,
+            onDubbedVolumeChange = viewModel::setDubbedAudioVolume,
+            onPickLocalVideo = onOpenLocalVideoPicker,
+            onClearLocalVideo = viewModel::clearLocalVideoUri,
+            onStartDubbingMp4 = {
+                viewModel.startDubbingMp4Export(onNeedSafFallback = onLaunchMp4SafSave)
+            },
+            onCancelDubbingMp4 = viewModel::cancelDubbingMp4Export,
             onGoToHome = { viewModel.selectTab(AppTab.HOME) },
             modifier = modifier,
         )
