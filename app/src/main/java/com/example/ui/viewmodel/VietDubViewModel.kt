@@ -47,7 +47,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
+import kotlin.math.min
 
 class VietDubViewModel(
     private val subtitleExtractor: SubtitleExtractor,
@@ -639,6 +643,24 @@ class VietDubViewModel(
         }
     }
 
+    fun setDuckingReleaseMs(releaseMs: Long) {
+        _uiState.update {
+            it.copy(result = it.result.copy(duckingReleaseMs = releaseMs.coerceIn(100L, 1500L)))
+        }
+    }
+
+    fun setDubbedSpeechSpeed(speed: Float) {
+        _uiState.update {
+            it.copy(result = it.result.copy(dubbedSpeechSpeed = speed.coerceIn(0.8f, 2.0f)))
+        }
+    }
+
+    fun setAutoFitSpeechSpeed(enabled: Boolean) {
+        _uiState.update {
+            it.copy(result = it.result.copy(autoFitSpeechSpeed = enabled))
+        }
+    }
+
     fun selectLocalVideoUri(uri: Uri) {
         val displayName = videoDubbingExporter.queryDisplayName(uri) ?: "video_cuc_bo.mp4"
         _uiState.update {
@@ -701,6 +723,10 @@ class VietDubViewModel(
             )
         }
 
+        val baseSpeed = result.dubbedSpeechSpeed.coerceIn(0.8f, 2.0f)
+        val autoFitSpeed = result.autoFitSpeechSpeed
+        val releaseMs = result.duckingReleaseMs.coerceIn(100L, 1500L)
+
         mp4DubbingJob = viewModelScope.launch {
             val workDir = File(cacheRootDir, "dub_export_${System.currentTimeMillis()}").apply { mkdirs() }
             activeDubbingWorkDir = workDir
@@ -761,14 +787,51 @@ class VietDubViewModel(
                             coroutineContext.ensureActive()
                             val textToSpeak = cue.translatedText.ifBlank { cue.originalText }.trim()
                             val wavOut = File(ttsDir, "cue_${cue.index}_${idx}.wav")
+
+                            val cueDurationMs = (cue.endMs - cue.startMs).coerceAtLeast(350L)
+                            val nextStartMs = cuesToDub.getOrNull(idx + 1)?.startMs
+                            val availableWindowMs = if (nextStartMs != null && nextStartMs > cue.startMs) {
+                                max(cueDurationMs, min(nextStartMs - cue.startMs, cueDurationMs + 500L))
+                            } else {
+                                cueDurationMs
+                            }
+
+                            var targetRate = baseSpeed
+                            if (autoFitSpeed) {
+                                // Ước lượng thời gian đọc ở tốc độ 1.0x (~70ms/ký tự + 140ms ngắt câu)
+                                val est1xMs = (textToSpeak.length * 70L) + 140L
+                                val neededRate = est1xMs.toFloat() / availableWindowMs.toFloat()
+                                targetRate = max(baseSpeed, neededRate).coerceIn(0.8f, 1.85f)
+                            }
+
                             ttsFrac = idx.toFloat() / cuesToDub.size.toFloat()
-                            updatePrepProgress("Đang tạo giọng đọc câu ${idx + 1}/${cuesToDub.size}...")
-                            val wavPath = ttsProvider.synthesizeToFile(
+                            updatePrepProgress(
+                                "Đang tạo giọng câu ${idx + 1}/${cuesToDub.size} (${String.format(java.util.Locale.US, "%.2fx", targetRate)})..."
+                            )
+                            var wavPath = ttsProvider.synthesizeToFile(
                                 text = textToSpeak,
                                 voice = selectedVoice,
-                                speechRate = 1.0f,
+                                speechRate = targetRate,
                                 outputFilePath = wavOut.absolutePath,
                             )
+
+                            // Nếu bật tự khớp thời gian và câu đọc thực tế vẫn dài hơn khung cho phép -> đọc lại nhanh hơn
+                            if (autoFitSpeed && targetRate < 1.95f) {
+                                val actualMs = readWavDurationMs(File(wavPath))
+                                if (actualMs > (availableWindowMs * 1.06f).toLong()) {
+                                    val ratio = actualMs.toFloat() / availableWindowMs.toFloat()
+                                    val adjustedRate = (targetRate * ratio).coerceIn(baseSpeed, 2.0f)
+                                    if (adjustedRate > targetRate + 0.08f) {
+                                        wavPath = ttsProvider.synthesizeToFile(
+                                            text = textToSpeak,
+                                            voice = selectedVoice,
+                                            speechRate = adjustedRate,
+                                            outputFilePath = wavOut.absolutePath,
+                                        )
+                                    }
+                                }
+                            }
+
                             list.add(
                                 DubbedAudioSegment(
                                     cueIndex = cue.index,
@@ -801,7 +864,7 @@ class VietDubViewModel(
                     videoPath = sourceVideoFile.absolutePath,
                     originalAudioVolume = result.originalAudioVolume,
                     dubbedAudioVolume = result.dubbedAudioVolume,
-                    duckingReleaseMs = 500L,
+                    duckingReleaseMs = releaseMs,
                     segments = segments,
                     outputPath = outputMp4.absolutePath,
                     onProgress = { p ->
@@ -905,6 +968,42 @@ class VietDubViewModel(
                 }
             }
         }
+    }
+
+    private fun readWavDurationMs(file: File): Long {
+        if (!file.exists() || file.length() <= 44L) return 0L
+        return runCatching {
+            val header = ByteArray(min(file.length(), 4096L).toInt())
+            file.inputStream().use { it.read(header) }
+            val bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+            if (header[0] != 'R'.code.toByte() || header[1] != 'I'.code.toByte() ||
+                header[2] != 'F'.code.toByte() || header[3] != 'F'.code.toByte()
+            ) {
+                return 0L
+            }
+            var channels = 1
+            var sampleRate = 22050
+            var bitsPerSample = 16
+            var dataSize = 0
+            var pos = 12
+            while (pos + 8 <= header.size) {
+                val chunkId = String(header, pos, 4, Charsets.US_ASCII)
+                val chunkSize = bb.getInt(pos + 4)
+                val payloadStart = pos + 8
+                if (chunkId == "fmt " && payloadStart + 16 <= header.size) {
+                    channels = bb.getShort(payloadStart + 2).toInt().coerceAtLeast(1)
+                    sampleRate = bb.getInt(payloadStart + 4).coerceAtLeast(8000)
+                    bitsPerSample = bb.getShort(payloadStart + 14).toInt().coerceAtLeast(8)
+                } else if (chunkId == "data") {
+                    dataSize = chunkSize.coerceAtLeast(0)
+                    break
+                }
+                if (chunkSize < 0) break
+                pos = payloadStart + chunkSize + (chunkSize and 1)
+            }
+            val bytesPerSec = sampleRate.toLong() * channels * (bitsPerSample / 8).coerceAtLeast(1)
+            if (dataSize <= 0 || bytesPerSec <= 0L) 0L else (dataSize.toLong() * 1000L) / bytesPerSec
+        }.getOrDefault(0L)
     }
 
     fun exportDubbedMp4ToSafUri(uri: Uri) {
